@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.env
+data/
+dist/
+*.egg-info/
+benchmarks/results/latest_checkpoint.json
+.DS_Store

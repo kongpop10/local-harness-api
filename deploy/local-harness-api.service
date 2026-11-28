@@ -1,0 +1,20 @@
+[Unit]
+Description=Local Harness API Gateway fronting local Ignis server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Adjust paths if your clone or uv binary lives elsewhere (%h = user home directory)
+WorkingDirectory=%h/local-harness-api
+ExecStart=%h/.local/bin/uv run python -m harness.server
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=mixed
+Nice=5
+MemoryHigh=2G
+MemoryMax=3G
+
+[Install]
+WantedBy=default.target
