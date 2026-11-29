@@ -24,7 +24,7 @@ from harness.config import Settings
 from harness.constraint_compiler import ConstraintCompiler
 from harness.decisions import CascadeDecisionBackend, DecisionTelemetryStore
 from harness.lane_scheduler import LanePriority, LaneScheduler, UpstreamBusyError
-from harness.orchestrator import HarnessOrchestrator
+from harness.orchestrator import HarnessOrchestrator, has_client_tool_loop
 from harness.retrieval import RetrievalEngine
 from harness.safety import SafetyGate
 from harness.sandbox import BwrapSandbox
@@ -116,6 +116,8 @@ def create_app(
             "upstream_base_url": cfg.upstream_base_url,
             "upstream_model": info.model_id or None,
             "decision_backend": cfg.decision_backend,
+            "privacy_local_only": cfg.privacy_local_only,
+            "systemone_supported": decision_engine.systemone_supported,
             "jev_overflow_configured": decision_engine.jev_available,
             "max_upstream_lanes": lane_scheduler.max_lanes,
             "active_lanes": lane_scheduler.active_lanes,
@@ -145,10 +147,16 @@ def create_app(
         payload: dict[str, Any] = await request.json()
         requested_model = str(payload.get("model") or "local:auto")
         stream = bool(payload.get("stream", False))
+        client_tool_loop = has_client_tool_loop(payload)
 
-        is_harness_mode = requested_model in ("local:auto", "local:auto+debug")
-        debug = requested_model == "local:auto+debug"
+        # Auto-bypass inner verification loop when an outer harness drives its own tools,
+        # preserving KV prefix cache, zero triage latency, and full delta.tool_calls streaming.
+        is_harness_mode = (
+            requested_model in ("local:auto", "local:auto+debug") and not client_tool_loop
+        )
+        debug = requested_model == "local:auto+debug" and not client_tool_loop
         mode = orchestrator.resolve_reasoning_mode(requested_model) if is_harness_mode else "verbose"
+        extra_headers = {"X-Harness-Route": "tool_loop_passthrough"} if client_tool_loop else {}
         mux = StreamMux(
             model=requested_model,
             mode=mode,
@@ -183,11 +191,11 @@ def create_app(
             return StreamingResponse(
                 _sse_gen(),
                 media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", **extra_headers},
             )
 
         await _drive()
-        return JSONResponse(mux.to_completion_dict())
+        return JSONResponse(mux.to_completion_dict(), headers=extra_headers)
 
     @app.post("/v1/responses", dependencies=[Depends(verify_auth)])
     async def responses_passthrough(request: Request) -> Response:

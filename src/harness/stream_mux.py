@@ -41,6 +41,7 @@ class StreamMux:
         self._queue: asyncio.Queue[str | None] = asyncio.Queue()
         self._reasoning_accum: list[str] = []
         self._content_accum: list[str] = []
+        self._tool_calls_accum: dict[int, dict[str, Any]] = {}
         self._cot_buf = ""
         self._last_cot_flush = 0.0
         self._last_activity = time.monotonic()
@@ -147,6 +148,33 @@ class StreamMux:
         self._last_activity = time.monotonic()
         self._queue.put_nowait(self._chunk_sse({"content": text}))
 
+    def emit_tool_calls(self, tool_calls: list[dict[str, Any]]) -> None:
+        """Forward OpenAI tool_call deltas transparently (requires barrier open)."""
+        if not self._barrier_open:
+            raise RuntimeError(
+                "Content barrier violation: emit_tool_calls called before barrier open"
+            )
+        if not tool_calls:
+            return
+        for pos, tc in enumerate(tool_calls):
+            idx = int(tc.get("index", pos))
+            entry = self._tool_calls_accum.setdefault(
+                idx,
+                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+            )
+            if tc.get("id"):
+                entry["id"] = str(tc["id"])
+            if tc.get("type"):
+                entry["type"] = str(tc["type"])
+            fn = tc.get("function")
+            if isinstance(fn, dict):
+                if fn.get("name"):
+                    entry["function"]["name"] += str(fn["name"])
+                if fn.get("arguments") is not None:
+                    entry["function"]["arguments"] += str(fn["arguments"])
+        self._last_activity = time.monotonic()
+        self._queue.put_nowait(self._chunk_sse({"tool_calls": tool_calls}))
+
     def finish(
         self,
         *,
@@ -204,10 +232,15 @@ class StreamMux:
     def to_completion_dict(self) -> dict[str, Any]:
         """Build a standard non-streaming OpenAI chat.completion JSON response."""
         self._flush_cot(force=True)
+        content_text = "".join(self._content_accum)
         message: dict[str, Any] = {
             "role": "assistant",
-            "content": "".join(self._content_accum),
+            "content": content_text if (content_text or not self._tool_calls_accum) else None,
         }
+        if self._tool_calls_accum:
+            message["tool_calls"] = [
+                self._tool_calls_accum[idx] for idx in sorted(self._tool_calls_accum)
+            ]
         reasoning = "".join(self._reasoning_accum)
         if reasoning:
             message["reasoning_content"] = reasoning

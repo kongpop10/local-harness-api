@@ -35,6 +35,16 @@ class SafetyVerdict:
     blast_radius: float = 0.0
 
 
+def check_static_safety(code: str) -> tuple[bool, str]:
+    """Deterministic static denylist check for sandboxed Python/commands."""
+    for pattern, label in _STATIC_DENY_PATTERNS:
+        if pattern.search(code):
+            return False, (
+                f"Blocked by static safety policy: {label}. Rewrite using pure workspace compute."
+            )
+    return True, "ok"
+
+
 class SafetyGate:
     """Non-interactive pre-execution safety gate for sandboxed Python/commands.
 
@@ -61,14 +71,14 @@ class SafetyGate:
         purpose: str = "sandbox_python",
     ) -> SafetyVerdict:
         # Layer 1: deterministic fast denylist
-        for pattern, label in _STATIC_DENY_PATTERNS:
-            if pattern.search(code):
-                return SafetyVerdict(
-                    allowed=False,
-                    reason=f"Blocked by static safety policy: {label}. Rewrite using pure workspace compute.",
-                    requires_approval_prob=1.0,
-                    blast_radius=3.0,
-                )
+        safe, reason = check_static_safety(code)
+        if not safe:
+            return SafetyVerdict(
+                allowed=False,
+                reason=reason,
+                requires_approval_prob=1.0,
+                blast_radius=3.0,
+            )
 
         # Layer 2: batched Decision Plane check (requires_user_approval + blast_radius)
         state = f"PURPOSE: {purpose}\nISOLATED_WORKSPACE_ONLY: true\nCODE:\n{code[:4000]}"

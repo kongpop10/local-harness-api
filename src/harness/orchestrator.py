@@ -30,6 +30,31 @@ MAX_REPAIR_CYCLES = 3
 MAX_SOLVER_TURNS = 5
 
 
+def _add_usage(total: dict[str, int], delta_usage: dict[str, Any]) -> None:
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        val = delta_usage.get(key)
+        if isinstance(val, int | float):
+            total[key] = total.get(key, 0) + int(val)
+
+
+def has_client_tool_loop(payload: dict[str, Any]) -> bool:
+    """Return True when an outer harness is driving its own OpenAI tool-calling loop."""
+    tools = payload.get("tools")
+    if isinstance(tools, list) and len(tools) > 0:
+        return True
+    tool_choice = payload.get("tool_choice")
+    if tool_choice not in (None, "none"):
+        return True
+    messages = payload.get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("role") == "tool" or msg.get("tool_calls"):
+                return True
+    return False
+
+
 def _extract_user_prompt(messages: list[dict[str, Any]]) -> str:
     for msg in reversed(messages):
         if msg.get("role") == "user":
@@ -104,6 +129,8 @@ class HarnessOrchestrator:
                 mux.emit_solver_reasoning(delta.reasoning)
             if delta.content:
                 mux.emit_content(delta.content)
+            if delta.tool_calls:
+                mux.emit_tool_calls(delta.tool_calls)
             if delta.finish_reason:
                 last_finish = delta.finish_reason
             if delta.usage:
@@ -205,9 +232,14 @@ class HarnessOrchestrator:
 
         # 4. Select <=6 active tools via ToolRouter
         allowed_tool_names = {"submit_artifact", "workspace_fs"}
-        if needs_sandbox >= 0.45 or contract.requires_science_script:
+        if (
+            needs_sandbox >= 0.45
+            or contract.requires_science_script
+            or pipeline == "science_grounded"
+            or len(contract.hard_constraints) >= 2
+        ):
             allowed_tool_names.add("run_python")
-        if needs_retrieval >= 0.45 or contract.requires_citations or pipeline == "science_grounded":
+        if needs_retrieval >= 0.45 or contract.requires_citations:
             allowed_tool_names.update({"search_academic", "fetch_document"})
 
         active_tools = await self._tool_router.select_tools(
@@ -393,6 +425,7 @@ class HarnessOrchestrator:
                 turn_tool_choice = "auto"
 
             # Stream solver turn (lane held ONLY during this upstream stream!)
+            turn_usage: dict[str, Any] = {}
             async for delta in self._upstream.stream_chat(
                 {
                     "messages": solver_messages,
@@ -415,7 +448,9 @@ class HarnessOrchestrator:
                 if delta.tool_calls:
                     tool_calls.extend(delta.tool_calls)
                 if delta.usage:
-                    last_usage.update(delta.usage)
+                    turn_usage = dict(delta.usage)
+            if turn_usage:
+                _add_usage(last_usage, turn_usage)
 
             # Lane slot is now RELEASED for all tool/sandbox/retrieval/watchdog work
             assistant_text = "".join(content_parts).strip()

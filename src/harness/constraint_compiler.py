@@ -104,17 +104,20 @@ _EMIT_CONTRACT_TOOL = {
 _COMPILER_SYSTEM_PROMPT = """You are a strict Constraint Compiler.
 Analyze the user prompt and call emit_contract ONLY with explicit, testable constraints actually stated in the prompt.
 Rules:
-- Put mechanically checkable rules in hard_constraints using exact params:
+- Put ONLY explicit, strictly required mechanically checkable rules in hard_constraints using exact params:
   * word_limit: {"max_words": <int>}
   * min_words: {"min_words": <int>}
   * char_limit: {"max_chars": <int>}
-  * regex_must_match: {"pattern": "<regex>"}
+  * regex_must_match: {"pattern": "<regex>", "min_count": <optional int>, "max_count": <optional int>}
+    (Use min_count when a pattern/word/all-caps/placeholder must appear at least N times;
+     for LaTeX \boxed{...}, use "\\boxed\\{" so nested braces work cleanly.)
   * regex_forbidden: {"pattern": "<regex>"}
-  * no_bullets: {}
+  * no_bullets: {} (ONLY when user explicitly forbids bullets/lists)
   * required_headings: {"headings": ["Heading 1", ...]}
   * json_valid: {}
   * exact_lines: {"count": <int>}
 - Put tone, analytical depth, rigor, or semantic requirements in soft_constraints.
+- NEVER add a hard constraint (especially no_bullets) unless the user prompt explicitly requires or forbids it.
 - If the prompt includes a conditional fallback (e.g., "if X does not exist, state it cannot be verified"), combine the primary request and its fallback into ONE single conditional soft_constraint rather than separate unconditional rules.
 - Set requires_citations=true if the user asks for paper/source citations.
 - Set requires_science_script=true if the user asks for math derivation, dimensional/unit analysis, or numerical verification.
@@ -299,13 +302,36 @@ for hc in CONTRACT.get("hard_constraints", []):
 
     elif kind == "regex_must_match":
         pat = params.get("pattern", "")
-        if pat and not re.search(pat, TEXT, re.M):
-            FAILURES.append(f"{{hid}} ({{desc}}): required pattern {{pat!r}} not found")
+        if pat:
+            try:
+                matches = list(re.finditer(pat, TEXT, re.M))
+            except re.error:
+                matches = None
+            if matches is not None:
+                min_cnt = params.get("min_count")
+                max_cnt = params.get("max_count")
+                if min_cnt is None and max_cnt is None:
+                    min_cnt = 1
+                if min_cnt is not None and len(matches) < int(min_cnt):
+                    FAILURES.append(
+                        f"{{hid}} ({{desc}}): pattern {{pat!r}} matched {{len(matches)}} times, need >= {{int(min_cnt)}}"
+                    )
+                if max_cnt is not None and len(matches) > int(max_cnt):
+                    FAILURES.append(
+                        f"{{hid}} ({{desc}}): pattern {{pat!r}} matched {{len(matches)}} times, need <= {{int(max_cnt)}}"
+                    )
 
     elif kind == "regex_forbidden":
         pat = params.get("pattern", "")
-        if pat and re.search(pat, TEXT, re.M | re.I):
-            FAILURES.append(f"{{hid}} ({{desc}}): forbidden pattern {{pat!r}} matched")
+        if pat:
+            # Respect case when pattern explicitly targets letter-case ranges like [A-Z] or [a-z].
+            has_case_class = bool(re.search(r"\\[(?:A-Z|a-z)", pat))
+            flags = re.M if (params.get("case_sensitive") or has_case_class) else (re.M | re.I)
+            try:
+                if re.search(pat, TEXT, flags):
+                    FAILURES.append(f"{{hid}} ({{desc}}): forbidden pattern {{pat!r}} matched")
+            except re.error:
+                pass
 
     elif kind == "required_headings":
         for heading in params.get("headings") or []:

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import time
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -389,8 +390,240 @@ class JevApiBackend:
         return parsed, (body.get("usage") or {}), latency_ms
 
 
+_UNSUPPORTED_SYSTEMONE_STATUSES = {404, 405, 501}
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+
+
+def _extract_json_object(text: str) -> dict[str, Any]:
+    cleaned = _THINK_BLOCK_RE.sub("", text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(cleaned[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
+def _clamp(val: Any, lo: float, hi: float, default: float) -> float:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, num))
+
+
+class OpenAIChatDecisionBackend:
+    """OpenAI-compatible fallback decision backend for Ollama, llama.cpp, vLLM, and LM Studio.
+
+    Uses a single forced named tool_choice call on /v1/chat/completions (falling back once to
+    plain JSON output if the upstream rejects named tool_choice) so non-Ignis servers work out
+    of the box without /v1/systemone.
+    """
+
+    name = "openai_chat"
+
+    def __init__(
+        self,
+        settings: Settings,
+        client: httpx.AsyncClient,
+        lane_scheduler: LaneScheduler,
+    ) -> None:
+        self._settings = settings
+        self._client = client
+        self._lanes = lane_scheduler
+
+    @staticmethod
+    def _build_tool_schema(questions: dict[str, QuestionSpec]) -> dict[str, Any]:
+        properties: dict[str, Any] = {}
+        for qid, spec in questions.items():
+            if isinstance(spec, ChoiceQ):
+                properties[qid] = {
+                    "type": "object",
+                    "description": f"{spec.instructions} Criteria: {json.dumps(spec.criteria)}",
+                    "properties": {
+                        "choice": {"type": "string", "enum": list(spec.criteria.keys())},
+                        "confidence": {"type": "number"},
+                    },
+                    "required": ["choice", "confidence"],
+                }
+            elif isinstance(spec, ScoreQ):
+                max_idx = max(1, len(spec.criteria) - 1)
+                rubric = "; ".join(f"{i}={c}" for i, c in enumerate(spec.criteria))
+                properties[qid] = {
+                    "type": "object",
+                    "description": f"{spec.instructions} Scale 0..{max_idx}: {rubric}",
+                    "properties": {
+                        "score": {"type": "number"},
+                        "confidence": {"type": "number"},
+                    },
+                    "required": ["score", "confidence"],
+                }
+            else:
+                properties[qid] = {
+                    "type": "object",
+                    "description": f"{spec.instructions} Return probability in [0.0, 1.0].",
+                    "properties": {"noul": {"type": "number"}},
+                    "required": ["noul"],
+                }
+        return {
+            "type": "function",
+            "function": {
+                "name": "emit_decisions",
+                "description": "Return calibrated typed answers for every question ID.",
+                "parameters": {
+                    "type": "object",
+                    "properties": properties,
+                    "required": list(questions.keys()),
+                },
+            },
+        }
+
+    def _parse_answers(
+        self, raw_obj: dict[str, Any], questions: dict[str, QuestionSpec]
+    ) -> dict[str, QuestionAnswer]:
+        parsed: dict[str, QuestionAnswer] = {}
+        for qid, spec in questions.items():
+            entry = raw_obj.get(qid)
+            if not isinstance(entry, dict):
+                raw_ans: dict[str, Any] = {"type": "error", "code": "missing_answer"}
+            elif isinstance(spec, ChoiceQ):
+                choice = str(entry.get("choice") or "")
+                if choice not in spec.criteria:
+                    raw_ans = {"type": "error", "code": "invalid_choice"}
+                else:
+                    raw_ans = {
+                        "type": "choice",
+                        "choice": choice,
+                        "confidence": _clamp(entry.get("confidence"), 0.0, 1.0, 0.5),
+                    }
+            elif isinstance(spec, ScoreQ):
+                max_idx = float(max(1, len(spec.criteria) - 1))
+                raw_ans = {
+                    "type": "score",
+                    "score": _clamp(entry.get("score"), 0.0, max_idx, 1.0),
+                    "confidence": _clamp(entry.get("confidence"), 0.0, 1.0, 0.5),
+                }
+            else:
+                p_val = entry.get("noul")
+                if p_val is None:
+                    p_val = entry.get("probability")
+                raw_ans = {"type": "noul", "noul": _clamp(p_val, 0.0, 1.0, 0.5)}
+
+            parsed[qid] = evaluate_band(
+                qid,
+                raw_ans,
+                backend=self.name,
+                noul_pass=self._settings.noul_pass_threshold,
+                noul_fail=self._settings.noul_fail_threshold,
+                choice_conf=self._settings.choice_confidence_threshold,
+            )
+        return parsed
+
+    async def decide_raw(
+        self, state: str | dict[str, Any], questions: dict[str, QuestionSpec]
+    ) -> tuple[dict[str, QuestionAnswer], dict[str, Any], float]:
+        info = await self._lanes.resolve_upstream_model(self._client)
+        model = self._settings.upstream_model or info.model_id or "default"
+        state_str = (
+            state if isinstance(state, str) else json.dumps(state, ensure_ascii=False, sort_keys=True)
+        )
+        tool_spec = self._build_tool_schema(questions)
+        q_desc = json.dumps({k: v.model_dump() for k, v in questions.items()}, ensure_ascii=False)
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a calibrated System-One decision head. Evaluate STATE against each "
+                    "question in QUESTIONS and call emit_decisions with calibrated probabilities "
+                    "in [0.0, 1.0]. Be concise and do not explain."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"STATE:\n{state_str[:12000]}\n\nQUESTIONS:\n{q_desc}",
+            },
+        ]
+        url = f"{self._settings.upstream_base_url.rstrip('/')}/chat/completions"
+
+        async def _post(body: dict[str, Any]) -> httpx.Response:
+            async with self._lanes.acquire(LanePriority.INTERACTIVE):
+                resp = await self._client.post(url, json=body, timeout=45.0)
+            if resp.status_code == 503:
+                raise UpstreamBusyError("OpenAI fallback decision endpoint returned 503")
+            return resp
+
+        t0 = time.perf_counter()
+        tool_body: dict[str, Any] = {
+            "model": model,
+            "stream": False,
+            "temperature": 0.0,
+            "max_tokens": 512,
+            "messages": messages,
+            "tools": [tool_spec],
+            "tool_choice": {"type": "function", "function": {"name": "emit_decisions"}},
+        }
+        resp = await self._lanes.run_with_503_retry(lambda: _post(tool_body), max_wait_sec=30.0)
+        if resp.status_code in (400, 422):
+            # Fallback once for local servers/models that do not support named tool_choice.
+            json_messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a calibrated System-One decision head. Return ONLY a raw JSON "
+                        "object mapping each question ID to its typed answer "
+                        '({"choice": ..., "confidence": 0..1} | {"score": ..., "confidence": 0..1}'
+                        ' | {"noul": 0..1}). No prose or markdown.'
+                    ),
+                },
+                messages[1],
+            ]
+            plain_body: dict[str, Any] = {
+                "model": model,
+                "stream": False,
+                "temperature": 0.0,
+                "max_tokens": 512,
+                "messages": json_messages,
+            }
+            resp = await self._lanes.run_with_503_retry(
+                lambda: _post(plain_body), max_wait_sec=30.0
+            )
+        resp.raise_for_status()
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        body = resp.json()
+
+        choices = body.get("choices") or []
+        msg = choices[0].get("message", {}) if choices else {}
+        raw_obj: dict[str, Any] = {}
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            if fn.get("name") == "emit_decisions":
+                args = fn.get("arguments")
+                if isinstance(args, dict):
+                    raw_obj = args
+                elif isinstance(args, str):
+                    raw_obj = _extract_json_object(args)
+                break
+        if not raw_obj:
+            raw_obj = _extract_json_object(str(msg.get("content") or ""))
+
+        return self._parse_answers(raw_obj, questions), (body.get("usage") or {}), latency_ms
+
+
 class CascadeDecisionBackend:
-    """Ignis native /v1/systemone primary with Jev overflow on saturation/engine_full/dead-band."""
+    """Ignis /v1/systemone primary with OpenAI chat fallback and Jev overflow/escalation."""
 
     def __init__(
         self,
@@ -401,13 +634,21 @@ class CascadeDecisionBackend:
     ) -> None:
         self._settings = settings
         self._ignis = IgnisSystemOneBackend(settings, client)
+        self._openai_chat = OpenAIChatDecisionBackend(settings, client, lane_scheduler)
         self._jev = JevApiBackend(settings, client)
         self._lanes = lane_scheduler
         self._telemetry = telemetry
+        self._systemone_supported: bool | None = (
+            False if settings.decision_backend == "openai_chat" else None
+        )
 
     @property
     def jev_available(self) -> bool:
         return self._jev.available
+
+    @property
+    def systemone_supported(self) -> bool | None:
+        return self._systemone_supported
 
     async def _call_ignis_with_lane_wait(
         self, state: str | dict[str, Any], questions: dict[str, QuestionSpec]
@@ -415,6 +656,7 @@ class CascadeDecisionBackend:
         async def _once() -> tuple[dict[str, QuestionAnswer], dict[str, Any], float]:
             async with self._lanes.acquire(LanePriority.INTERACTIVE):
                 answers, usage, ms = await self._ignis.decide_raw(state, questions)
+            self._systemone_supported = True
             if any(a.error_code == "engine_full" for a in answers.values()):
                 raise UpstreamBusyError("Ignis /v1/systemone reported engine_full")
             return answers, usage, ms
@@ -434,9 +676,22 @@ class CascadeDecisionBackend:
         local_only = (
             privacy_local_only
             or self._settings.privacy_local_only
-            or self._settings.decision_backend == "ignis_only"
+            or self._settings.decision_backend in ("ignis_only", "openai_chat")
             or not self._jev.available
         )
+
+        # Explicit OpenAI-compatible chat decision backend (Ollama / llama.cpp / vLLM / LM Studio)
+        if self._settings.decision_backend == "openai_chat":
+            answers, usage, ms = await self._openai_chat.decide_raw(state, questions)
+            result = DecisionBatchResult(
+                answers=answers,
+                backend=self._openai_chat.name,
+                route_reason="primary_openai_chat",
+                latency_ms=ms,
+                usage=usage,
+            )
+            await self._log(task_id, stage, state, questions, result)
+            return result
 
         # Jev-only mode (unless privacy_local_only explicitly overrides)
         if self._settings.decision_backend == "jev_only" and not privacy_local_only:
@@ -451,7 +706,7 @@ class CascadeDecisionBackend:
             await self._log(task_id, stage, state, questions, result)
             return result
 
-        # Fast-path overflow when all Ignis decode lanes are busy
+        # Fast-path overflow when all upstream decode lanes are busy
         if not local_only and self._lanes.lanes_saturated:
             answers, usage, ms = await self._jev.decide_raw(state, questions)
             result = DecisionBatchResult(
@@ -464,20 +719,43 @@ class CascadeDecisionBackend:
             await self._log(task_id, stage, state, questions, result)
             return result
 
-        # Strict local-only path: wait cleanly on LaneScheduler if lanes are busy
-        if local_only:
-            answers, usage, ms = await self._call_ignis_with_lane_wait(state, questions)
+        # Cached non-Ignis upstream (previous /v1/systemone returned 404/405/501)
+        if self._systemone_supported is False:
+            answers, usage, ms = await self._openai_chat.decide_raw(state, questions)
             result = DecisionBatchResult(
                 answers=answers,
-                backend=self._ignis.name,
-                route_reason="primary_local_only",
+                backend=self._openai_chat.name,
+                route_reason="openai_chat_fallback",
                 latency_ms=ms,
                 usage=usage,
             )
             await self._log(task_id, stage, state, questions, result)
             return result
 
-        # Cascade path: try Ignis first; overflow engine_full / 503 / transport errors to Jev
+        # Strict local-only path: wait cleanly on LaneScheduler, auto-falling back if no /systemone
+        if local_only:
+            try:
+                answers, usage, ms = await self._call_ignis_with_lane_wait(state, questions)
+                backend_used = self._ignis.name
+                route_reason = "primary_local_only"
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in _UNSUPPORTED_SYSTEMONE_STATUSES:
+                    raise
+                self._systemone_supported = False
+                answers, usage, ms = await self._openai_chat.decide_raw(state, questions)
+                backend_used = self._openai_chat.name
+                route_reason = "systemone_unsupported_fallback"
+            result = DecisionBatchResult(
+                answers=answers,
+                backend=backend_used,
+                route_reason=route_reason,
+                latency_ms=ms,
+                usage=usage,
+            )
+            await self._log(task_id, stage, state, questions, result)
+            return result
+
+        # Cascade path: try Ignis first; fall back to openai_chat on 404/405/501, or Jev on busy
         t_total = time.perf_counter()
         route_reason = "primary"
         backend_used = self._ignis.name
@@ -485,6 +763,30 @@ class CascadeDecisionBackend:
 
         try:
             answers, usage, _ = await self._ignis.decide_raw(state, questions)
+            self._systemone_supported = True
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in _UNSUPPORTED_SYSTEMONE_STATUSES:
+                self._systemone_supported = False
+                answers, usage, ms = await self._openai_chat.decide_raw(state, questions)
+                result = DecisionBatchResult(
+                    answers=answers,
+                    backend=self._openai_chat.name,
+                    route_reason="systemone_unsupported_fallback",
+                    latency_ms=ms,
+                    usage=usage,
+                )
+                await self._log(task_id, stage, state, questions, result)
+                return result
+            answers, usage, ms = await self._jev.decide_raw(state, questions)
+            result = DecisionBatchResult(
+                answers=answers,
+                backend=self._jev.name,
+                route_reason="engine_full_overflow",
+                latency_ms=ms,
+                usage=usage,
+            )
+            await self._log(task_id, stage, state, questions, result)
+            return result
         except (UpstreamBusyError, httpx.HTTPError):
             answers, usage, ms = await self._jev.decide_raw(state, questions)
             result = DecisionBatchResult(

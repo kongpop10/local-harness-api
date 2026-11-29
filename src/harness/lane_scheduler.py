@@ -167,7 +167,12 @@ class LaneScheduler:
 
         discovered_id = str(chosen.get("id") or "")
         discovered_lanes = int(chosen.get("decode_lanes") or self._max_lanes)
-        discovered_ctx = int(chosen.get("max_model_len") or self._model_info.max_model_len)
+        discovered_ctx = int(
+            chosen.get("max_model_len")
+            or chosen.get("context_length")
+            or chosen.get("max_context_length")
+            or self._model_info.max_model_len
+        )
 
         effective_id = self._settings.upstream_model or discovered_id
         effective_lanes = self._pinned_lanes or max(1, discovered_lanes)

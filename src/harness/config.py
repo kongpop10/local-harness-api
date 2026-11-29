@@ -20,8 +20,8 @@ class Settings(BaseSettings):
     max_upstream_lanes: int = 0
     upstream_model_cache_ttl_sec: float = 15.0
 
-    # Decision Plane (Ignis native /v1/systemone + Jev overflow)
-    decision_backend: Literal["cascade", "ignis_only", "jev_only"] = "cascade"
+    # Decision Plane (Ignis native /v1/systemone, OpenAI chat fallback, + Jev overflow)
+    decision_backend: Literal["cascade", "ignis_only", "jev_only", "openai_chat"] = "cascade"
     decision_disable_thinking: bool = True
     jev_base_url: str = "https://api.typesafe.ai/v1"
     jev_model: str = "jev-1.14"

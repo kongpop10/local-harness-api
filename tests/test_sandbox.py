@@ -97,3 +97,68 @@ async def test_safety_gate_blocks_static_and_decision_flagged_scripts() -> None:
         dp_v = await gate.check_code("import os; os.system('chmod -R 777 /workspace')")
         assert dp_v.allowed is False
         assert "Safety Gate" in dp_v.reason
+
+
+async def test_constraint_compiler_regex_min_and_max_count(tmp_path: Path) -> None:
+    from harness.constraint_compiler import (
+        ConstraintContract,
+        HardConstraint,
+        write_contract_and_checks,
+    )
+
+    cfg = Settings(data_dir=tmp_path)
+    sb = BwrapSandbox(cfg)
+    ws = RunWorkspace(tmp_path).ensure()
+    contract = ConstraintContract(
+        hard_constraints=[
+            HardConstraint(
+                id="H_caps",
+                kind="regex_must_match",
+                description="At least 3 all-caps words",
+                params={"pattern": r"\b[A-Z]{2,}\b", "min_count": 3},
+            )
+        ]
+    )
+    write_contract_and_checks(ws, contract)
+
+    ws.write_artifact("Only TWO words in CAPS.")
+    fail_res = await sb.run_script(
+        ws, ws.tests_dir / "check_constraints.py", sandbox_mount_path="/tests/check_constraints.py"
+    )
+    assert not fail_res.ok
+    assert "matched 2 times, need >= 3" in fail_res.stderr
+
+    ws.write_artifact("Now THREE words IN CAPS.")
+    pass_res = await sb.run_script(
+        ws, ws.tests_dir / "check_constraints.py", sandbox_mount_path="/tests/check_constraints.py"
+    )
+    assert pass_res.ok
+
+    # Case-sensitive forbidden [A-Z] + graceful handling of invalid regex patterns
+    contract2 = ConstraintContract(
+        hard_constraints=[
+            HardConstraint(
+                id="H_lower",
+                kind="regex_forbidden",
+                description="No uppercase letters",
+                params={"pattern": "[A-Z]"},
+            ),
+            HardConstraint(
+                id="H_bad",
+                kind="regex_must_match",
+                description="Invalid regex must not crash script",
+                params={"pattern": "******"},
+            ),
+        ]
+    )
+    write_contract_and_checks(ws, contract2)
+    ws.write_artifact("all lowercase text works.")
+    ok_lower = await sb.run_script(
+        ws, ws.tests_dir / "check_constraints.py", sandbox_mount_path="/tests/check_constraints.py"
+    )
+    assert ok_lower.ok
+    ws.write_artifact("Has Uppercase.")
+    fail_upper = await sb.run_script(
+        ws, ws.tests_dir / "check_constraints.py", sandbox_mount_path="/tests/check_constraints.py"
+    )
+    assert not fail_upper.ok
